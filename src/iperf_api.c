@@ -1360,6 +1360,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 i_errno = IEUNIMP;
                 return -1;
 #endif /* linux */
+                break;
             case 'b':
 		slash = strchr(optarg, '/');
 		if (slash) {
@@ -3870,6 +3871,10 @@ iperf_reset_test(struct iperf_test *test)
 	free(test->extra_data);
 	test->extra_data = NULL;
     }
+    if (test->json_output_string) {
+	free(test->json_output_string);
+	test->json_output_string = NULL;
+    }
 
     /* Free output line buffers, if any (on the server only) */
     struct iperf_textline *t;
@@ -5416,6 +5421,7 @@ iperf_create_pidfile(struct iperf_test *test)
 {
     if (test->pidfile) {
 	int fd;
+	int flags;
 	char buf[8];
 
 	/* See if the file already exists and we can read it. */
@@ -5454,10 +5460,22 @@ iperf_create_pidfile(struct iperf_test *test)
 
 	/*
 	 * File didn't exist, we couldn't read it, or it didn't correspond to
-	 * a running process.  Try to create it.
+	 * a running process.  Try to create it.  Don't follow a symlink
+	 * at the pidfile path, or a privileged iperf3 would truncate and
+	 * overwrite whatever file the link points to.
 	 */
-	fd = open(test->pidfile, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR|S_IWUSR);
+	flags = O_WRONLY | O_CREAT | O_TRUNC;
+#if defined(O_NOFOLLOW)
+	flags |= O_NOFOLLOW;
+#endif /* O_NOFOLLOW */
+	fd = open(test->pidfile, flags, S_IRUSR|S_IWUSR);
 	if (fd < 0) {
+	    /*
+	     * We never created the file, so don't let the exit path
+	     * unlink whatever is sitting at that pathname.
+	     */
+	    free(test->pidfile);
+	    test->pidfile = NULL;
 	    return -1;
 	}
 	snprintf(buf, sizeof(buf), "%d", getpid()); /* no trailing newline */
@@ -5592,6 +5610,10 @@ iperf_setaffinity(struct iperf_test *test, int affinity)
 #if defined(HAVE_SCHED_SETAFFINITY)
     cpu_set_t cpu_set;
 
+    if (affinity < 0 || affinity >= CPU_SETSIZE) {
+	i_errno = IEAFFINITY;
+        return -1;
+    }
     CPU_ZERO(&cpu_set);
     CPU_SET(affinity, &cpu_set);
     if (sched_setaffinity(0, sizeof(cpu_set_t), &cpu_set) != 0) {
@@ -5602,6 +5624,10 @@ iperf_setaffinity(struct iperf_test *test, int affinity)
 #elif defined(HAVE_CPUSET_SETAFFINITY)
     cpuset_t cpumask;
 
+    if (affinity < 0 || affinity >= CPU_SETSIZE) {
+        i_errno = IEAFFINITY;
+        return -1;
+    }
     if(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1,
                           sizeof(cpuset_t), &test->cpumask) != 0) {
         i_errno = IEAFFINITY;
@@ -5619,7 +5645,13 @@ iperf_setaffinity(struct iperf_test *test, int affinity)
     return 0;
 #elif defined(HAVE_SETPROCESSAFFINITYMASK)
 	HANDLE process = GetCurrentProcess();
-	DWORD_PTR processAffinityMask = 1 << affinity;
+	DWORD_PTR processAffinityMask;
+
+	if (affinity < 0 || affinity >= (int) (sizeof(DWORD_PTR) * 8)) {
+		i_errno = IEAFFINITY;
+		return -1;
+	}
+	processAffinityMask = (DWORD_PTR) 1 << affinity;
 
 	if (SetProcessAffinityMask(process, processAffinityMask) == 0) {
 		i_errno = IEAFFINITY;
